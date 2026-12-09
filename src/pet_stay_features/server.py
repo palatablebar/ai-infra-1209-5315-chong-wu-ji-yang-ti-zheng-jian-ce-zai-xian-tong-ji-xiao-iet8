@@ -121,6 +121,31 @@ def _ep_degraded(engine: PetStayEngine, _params: dict[str, str], _body: dict[str
     return int(HTTPStatus.OK), execute_degraded_flow(engine)
 
 
+def _ep_holiday_batch(engine: PetStayEngine, _params: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    watermark = str(body.get("watermark_utc", "2026-12-05T10:00:00Z"))
+    report = engine.holiday.assemble_holiday_batch(
+        body.get("slices", []),
+        watermark_utc=watermark,
+        target_view_id=body.get("target_view_id"),
+        record_wal=bool(body.get("record_wal", True)),
+    )
+    return int(HTTPStatus.OK), report.to_dict()
+
+
+def _ep_rollback_view(engine: PetStayEngine, params: dict[str, str], body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    receipt = engine.holiday.rollback_view(
+        view_id=params["view_id"],
+        reason=str(body.get("reason", "Manual rollback")),
+    )
+    return int(HTTPStatus.OK), receipt.to_dict()
+
+
+def _ep_batch_decisions(engine: PetStayEngine, params: dict[str, str], _body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    plan_id = params.get("plan_id") or None
+    rows = engine.holiday.list_batch_decisions(plan_id)
+    return int(HTTPStatus.OK), {"decisions": rows}
+
+
 API_ROUTE_TABLE: tuple[tuple[str, re.Pattern[str], EndpointFn], ...] = (
     ("GET", re.compile(r"^/healthz$"), _ep_healthz),
     ("GET", re.compile(r"^/routes$"), _ep_routes),
@@ -128,8 +153,12 @@ API_ROUTE_TABLE: tuple[tuple[str, re.Pattern[str], EndpointFn], ...] = (
     ("GET", re.compile(r"^/api/views$"), _ep_list_views),
     ("POST", re.compile(r"^/api/views$"), _ep_register_view),
     ("POST", re.compile(r"^/api/views/(?P<view_id>[A-Za-z0-9._-]+)/promote$"), _ep_promote_view),
+    ("POST", re.compile(r"^/api/views/(?P<view_id>[A-Za-z0-9._-]+)/rollback$"), _ep_rollback_view),
     ("POST", re.compile(r"^/api/oof/fit$"), _ep_fit_oof),
     ("POST", re.compile(r"^/api/features/assemble$"), _ep_assemble_features),
+    ("POST", re.compile(r"^/api/holiday/assemble$"), _ep_holiday_batch),
+    ("GET", re.compile(r"^/api/batch-decisions$"), _ep_batch_decisions),
+    ("GET", re.compile(r"^/api/batch-decisions/(?P<plan_id>[A-Za-z0-9._-]+)$"), _ep_batch_decisions),
     ("GET", re.compile(r"^/api/ledger$"), _ep_list_ledger),
     ("POST", re.compile(r"^/api/ledger/(?P<ledger_id>[A-Za-z0-9._-]+)/replay$"), _ep_replay_ledger),
     ("POST", re.compile(r"^/api/demo$"), _ep_demo),

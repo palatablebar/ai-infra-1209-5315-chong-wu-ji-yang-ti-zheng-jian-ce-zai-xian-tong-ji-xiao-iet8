@@ -192,3 +192,93 @@ class TestPetStayEndToEnd(unittest.TestCase):
             server.shutdown()
             server.server_close()
             t.join(timeout=2)
+
+    def test_http_holiday_batch_rollback_and_decision_ledger(self) -> None:
+        container = PetStayHttpContainer(self.db_path, self.policy_path)
+        server = create_http_server("127.0.0.1", 0, container)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            payload = {
+                "watermark_utc": "2026-12-05T10:00:00Z",
+                "slices": [
+                    {
+                        "host_id": "hol-new-1",
+                        "city_code": "SH",
+                        "cage_tier": "STD_M",
+                        "breed_group": "CORGI",
+                        "vacant_cages": 2,
+                        "total_cages": 6,
+                        "response_sec": 40.0,
+                        "temp_c": 23.0,
+                        "humidity_pct": 50.0,
+                        "stay_count": 2,
+                        "booked_count": 1,
+                        "ping_ts": "2026-12-05T09:59:00Z",
+                    },
+                    {
+                        "host_id": "hol-mega",
+                        "city_code": "BJ",
+                        "cage_tier": "VIP_XL",
+                        "breed_group": "GOLDEN",
+                        "vacant_cages": 20,
+                        "total_cages": 120,
+                        "response_sec": 60.0,
+                        "temp_c": 24.0,
+                        "humidity_pct": 55.0,
+                        "stay_count": 80,
+                        "booked_count": 40,
+                        "ping_ts": "2026-12-05T09:59:05Z",
+                    },
+                    {
+                        "host_id": "hol-corrupt",
+                        "city_code": "HZ",
+                        "cage_tier": "STD_M",
+                        "breed_group": "CORGI",
+                        "vacant_cages": "__MISSING__",
+                        "total_cages": 8,
+                        "response_sec": 45.0,
+                        "temp_c": 23.0,
+                        "humidity_pct": 51.0,
+                        "stay_count": 5,
+                        "booked_count": 2,
+                        "ping_ts": "2026-12-05T09:58:40Z",
+                    },
+                ],
+            }
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/holiday/assemble",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                report = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(report["plan"]["defect_item_count"], 1)
+            self.assertEqual(len(report["packets"]), 2)
+            self.assertTrue(report["processed_in_order"])
+            plan_id = report["plan"]["plan_id"]
+
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{port}/api/batch-decisions/{plan_id}", timeout=3
+            ) as resp:
+                decisions = json.loads(resp.read().decode("utf-8"))["decisions"]
+            self.assertEqual(len(decisions), len(report["plan"]["groups"]))
+            self.assertTrue(all(d["decision_reason"] for d in decisions))
+
+            rb_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/views/fv-kennel-v1/rollback",
+                data=json.dumps({"reason": "http rollback drill"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(rb_req, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                receipt = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(receipt["view_id"], "fv-kennel-v1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            t.join(timeout=2)

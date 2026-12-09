@@ -14,7 +14,8 @@
 - `src/pet_stay_features/new_host_fallback/`：新店冷启层级收缩兜底、温度校准置信度与 OOD 拒识放行门
 - `src/pet_stay_features/snapshot_key_cache/`：依赖图环路检查与基于视图/策略/编码器摘要的缓存失效键管理
 - `src/pet_stay_features/pet_feature_ledger/`：精排特征包组装、WAL 落账与跨特征版本回放核验
-- `src/pet_stay_features/cli.py`：`demo`、`degraded`、`assemble`、`replay` 命令行接口
+- `src/pet_stay_features/holiday_batch_orchestrator/`：节假日集中上报的缺测占位防御隔离、系统主导跨店合批/大店独立微批规划、有界流式处理与回滚发布守卫
+- `src/pet_stay_features/cli.py`：`demo`、`degraded`、`holiday`、`assemble`、`replay` 命令行接口
 - `src/pet_stay_features/server.py`：`ThreadingHTTPServer` 多路由 JSON HTTP 服务（端口 `18415`）
 
 ## 快速运行
@@ -26,6 +27,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 # 运行标准演示与异常退化场景 CLI
 PYTHONPATH=src python3 -m pet_stay_features.cli demo
 PYTHONPATH=src python3 -m pet_stay_features.cli degraded
+# 节假日集中上报：跨店合批、大店隔离、缺测占位损坏隔离、回滚发布守卫
+PYTHONPATH=src python3 -m pet_stay_features.cli holiday
 
 # 启动 HTTP 服务
 PYTHONPATH=src python3 -m pet_stay_features.server --host 127.0.0.1 --port 18415

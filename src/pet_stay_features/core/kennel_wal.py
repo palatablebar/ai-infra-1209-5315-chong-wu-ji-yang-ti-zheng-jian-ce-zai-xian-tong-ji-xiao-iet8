@@ -38,6 +38,10 @@ class PetStayPolicy:
     calibration_temperature: float = 1.25
     ood_energy_threshold: float = -0.45
     batch_invariance_atol: float = 1e-6
+    holiday_target_batch_size: int = 32
+    holiday_large_host_burst_threshold: int = 8
+    holiday_max_merge_group_size: int = 32
+    holiday_large_host_cage_threshold: int = 40
 
     def policy_digest(self) -> str:
         """Return a deterministic SHA-256 hex digest of policy parameters."""
@@ -62,6 +66,10 @@ def load_pet_stay_policy(path: str | Path | None = None) -> PetStayPolicy:
         calibration_temperature=float(raw.get("calibration_temperature", 1.25)),
         ood_energy_threshold=float(raw.get("ood_energy_threshold", -0.45)),
         batch_invariance_atol=float(raw.get("batch_invariance_atol", 1e-6)),
+        holiday_target_batch_size=int(raw.get("holiday_target_batch_size", 32)),
+        holiday_large_host_burst_threshold=int(raw.get("holiday_large_host_burst_threshold", 8)),
+        holiday_max_merge_group_size=int(raw.get("holiday_max_merge_group_size", 32)),
+        holiday_large_host_cage_threshold=int(raw.get("holiday_large_host_cage_threshold", 40)),
     )
 
 
@@ -162,6 +170,25 @@ class KennelWalStore:
                     quarantine_status TEXT NOT NULL,
                     packet_json TEXT NOT NULL,
                     packet_digest TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS view_rollbacks (
+                    view_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    version_num INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    recorded_at TEXT NOT NULL,
+                    PRIMARY KEY (view_id, version_num)
+                );
+
+                CREATE TABLE IF NOT EXISTS batch_decision_ledger (
+                    decision_id TEXT PRIMARY KEY,
+                    plan_id TEXT NOT NULL,
+                    group_id TEXT NOT NULL,
+                    host_ids_json TEXT NOT NULL,
+                    merge_decision TEXT NOT NULL,
+                    decision_reason TEXT NOT NULL,
                     recorded_at TEXT NOT NULL
                 );
                 """
@@ -355,4 +382,97 @@ class KennelWalStore:
                 "SELECT * FROM feature_ledger ORDER BY rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+            return [dict(r) for r in rows]
+
+    def register_view_rollback(
+        self,
+        view_id: str,
+        namespace: str,
+        version_num: int,
+        reason: str,
+        recorded_at: str,
+    ) -> None:
+        """Idempotently record that a feature view version was rolled back (publish-blocked)."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO view_rollbacks (
+                    view_id, namespace, version_num, reason, recorded_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (view_id, namespace, int(version_num), reason, recorded_at),
+            )
+            conn.execute(
+                "UPDATE feature_views SET status = 'ROLLED_BACK' WHERE view_id = ?",
+                (view_id,),
+            )
+
+    def is_view_rolled_back(self, view_id: str) -> bool:
+        """Return True when the given feature view version is under an active rollback."""
+        with self._open() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM view_rollbacks WHERE view_id = ? LIMIT 1",
+                (view_id,),
+            ).fetchone()
+            return row is not None
+
+    def list_view_rollbacks(self) -> list[dict[str, Any]]:
+        """List all recorded feature view rollbacks newest first."""
+        with self._open() as conn:
+            rows = conn.execute(
+                "SELECT * FROM view_rollbacks ORDER BY rowid DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_ledger_for_view(self, view_id: str) -> int:
+        """Count published ledger entries bound to a feature view (must be zero for rolled-back)."""
+        with self._open() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM feature_ledger WHERE view_id = ?",
+                (view_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def count_ledger_for_view_after(self, view_id: str, since_iso: str) -> int:
+        """Count ledger rows for a view recorded at or after the given ISO timestamp."""
+        with self._open() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM feature_ledger WHERE view_id = ? AND recorded_at >= ?",
+                (view_id, since_iso),
+            ).fetchone()
+            return int(row["cnt"]) if row is not None else 0
+
+    def append_batch_decision(self, entry: dict[str, Any]) -> None:
+        """Append an immutable micro-batch merge decision record to the audit ledger."""
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO batch_decision_ledger (
+                    decision_id, plan_id, group_id, host_ids_json,
+                    merge_decision, decision_reason, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry["decision_id"],
+                    entry["plan_id"],
+                    entry["group_id"],
+                    entry["host_ids_json"],
+                    entry["merge_decision"],
+                    entry["decision_reason"],
+                    entry["recorded_at"],
+                ),
+            )
+
+    def list_batch_decisions(self, plan_id: str | None = None) -> list[dict[str, Any]]:
+        """List recorded micro-batch merge decisions, optionally filtered by plan_id."""
+        with self._open() as conn:
+            if plan_id is None:
+                rows = conn.execute(
+                    "SELECT * FROM batch_decision_ledger ORDER BY rowid ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM batch_decision_ledger WHERE plan_id = ? ORDER BY rowid ASC",
+                    (plan_id,),
+                ).fetchall()
             return [dict(r) for r in rows]

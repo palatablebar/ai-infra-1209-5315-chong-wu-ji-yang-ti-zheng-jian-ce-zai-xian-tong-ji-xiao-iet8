@@ -10,5 +10,9 @@
   "ood_mahalanobis_threshold": 3.8,
   "calibration_temperature": 1.25,
   "ood_energy_threshold": -0.45,
-  "batch_invariance_atol": 1e-6
+  "batch_invariance_atol": 1e-6,
+  "holiday_target_batch_size": 32,
+  "holiday_large_host_burst_threshold": 8,
+  "holiday_max_merge_group_size": 32,
+  "holiday_large_host_cage_threshold": 40
 }

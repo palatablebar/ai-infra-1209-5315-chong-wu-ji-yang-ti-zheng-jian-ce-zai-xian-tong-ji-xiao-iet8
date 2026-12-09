@@ -16,6 +16,10 @@ from pet_stay_features.core.kennel_wal import (
     PetStayPolicy,
     load_pet_stay_policy,
 )
+from pet_stay_features.holiday_batch_orchestrator import (
+    HolidayBatchOrchestratorService,
+    HolidayBatchPolicy,
+)
 from pet_stay_features.kennel_slice_reader.contracts import KennelSlice
 from pet_stay_features.kennel_slice_reader.service import KennelSliceReaderService
 from pet_stay_features.late_ping_quarantine.service import LatePingQuarantineService
@@ -50,6 +54,18 @@ class PetStayEngine:
             oof_encoder=self.oof_encoder,
             fallback=self.fallback,
             cache=self.cache,
+        )
+        holiday_policy = HolidayBatchPolicy(
+            target_batch_size=self.policy.holiday_target_batch_size,
+            large_host_burst_threshold=self.policy.holiday_large_host_burst_threshold,
+            max_merge_group_size=self.policy.holiday_max_merge_group_size,
+            cold_start_min_stays=self.policy.cold_start_min_stays,
+            large_host_cage_threshold=self.policy.holiday_large_host_cage_threshold,
+        )
+        self.holiday = HolidayBatchOrchestratorService(
+            wal=self.wal,
+            ledger_service=self.ledger,
+            policy=holiday_policy,
         )
 
 
@@ -184,6 +200,93 @@ def execute_degraded_flow(engine: PetStayEngine) -> dict[str, Any]:
     }
 
 
+def execute_holiday_flow(engine: PetStayEngine) -> dict[str, Any]:
+    """Exercise holiday burst: cross-store merge, large-store isolation, defect, rollback guard."""
+    wm = "2026-12-05T10:00:00Z"
+    ordinary = [
+        KennelSlice(
+            host_id=f"host-new-{i:03d}",
+            city_code="SH",
+            cage_tier="STD_M",
+            breed_group="POODLE",
+            vacant_cages=3,
+            total_cages=6,
+            response_sec=40.0 + i,
+            temp_c=23.0,
+            humidity_pct=50.0,
+            stay_count=2,
+            booked_count=1,
+            ping_ts="2026-12-05T09:59:00Z",
+        )
+        for i in range(3)
+    ]
+    # A large store bursts repeatedly; it must be isolated into dedicated batches.
+    large_burst = [
+        KennelSlice(
+            host_id="host-mega-001",
+            city_code="BJ",
+            cage_tier="VIP_XL",
+            breed_group="GOLDEN",
+            vacant_cages=20,
+            total_cages=120,
+            response_sec=60.0,
+            temp_c=24.0,
+            humidity_pct=55.0,
+            stay_count=80,
+            booked_count=40,
+            ping_ts="2026-12-05T09:59:05Z",
+        )
+        for _ in range(engine.holiday.policy.large_host_burst_threshold)
+    ]
+    # Corrupted missing-measurement placeholder: must be quarantined as a defect, not crash.
+    corrupted = [
+        {
+            "host_id": "host-corrupt-7",
+            "city_code": "HZ",
+            "cage_tier": "STD_M",
+            "breed_group": "CORGI",
+            "vacant_cages": "__MISSING__",
+            "total_cages": 8,
+            "response_sec": 45.0,
+            "temp_c": float("nan"),
+            "humidity_pct": 51.0,
+            "stay_count": 5,
+            "booked_count": 2,
+            "ping_ts": "2026-12-05T09:58:40Z",
+        }
+    ]
+    raw_batch = [s.to_dict() for s in ordinary] + [s.to_dict() for s in large_burst] + corrupted
+
+    report = engine.holiday.assemble_holiday_batch(raw_batch, watermark_utc=wm)
+    decisions = engine.holiday.list_batch_decisions(report.plan.plan_id)
+
+    # Concurrent rollback landing mid-batch: withdrawn view packets are suppressed, not ledgered.
+    target_view = engine.bridge.get_active_view()
+    rollback_receipt = engine.holiday.rollback_view(target_view.view_id, "Holiday emergency rollback drill")
+    post_rollback = engine.holiday.assemble_holiday_batch(
+        [s.to_dict() for s in ordinary[:1]],
+        watermark_utc=wm,
+        target_view_id=target_view.view_id,
+    )
+
+    return {
+        "scenario": "holiday",
+        "plan": report.plan.to_dict(),
+        "groups": [g.to_dict() for g in report.groups],
+        "defects": [d.to_dict() for d in report.defects],
+        "valid_packets": len(report.packets),
+        "processed_in_order": report.processed_in_order,
+        "peak_memory_bytes": report.peak_memory_bytes,
+        "merge_decisions_ledgered": len(decisions),
+        "rollback": rollback_receipt.to_dict(),
+        "post_rollback_suppressed": post_rollback.suppressed_rollback_count,
+        "post_rollback_published": post_rollback.published_count,
+        "rolled_back_ledger_rows_after_rollback": engine.wal.count_ledger_for_view_after(
+            target_view.view_id, rollback_receipt.recorded_at
+        ),
+    }
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     """Create ArgumentParser for pet_stay_features CLI."""
     parser = argparse.ArgumentParser(prog="pet-stay-features", description="Pet boarding feature view and fallback CLI")
@@ -193,6 +296,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("demo", help="Run standard view promotion, fallback, and replay demo")
     sub.add_parser("degraded", help="Run degraded overlap, stale lock, late ping, and OOD demo")
+    sub.add_parser("holiday", help="Run holiday burst merge, defect isolation, and rollback demo")
 
     asm = sub.add_parser("assemble", help="Assemble a ranking feature packet for a boarding host")
     asm.add_argument("--host-id", required=True)
@@ -230,6 +334,8 @@ def _run_subcommand(args: argparse.Namespace, engine: PetStayEngine) -> int:
         result = execute_demo_flow(engine)
     elif args.command == "degraded":
         result = execute_degraded_flow(engine)
+    elif args.command == "holiday":
+        result = execute_holiday_flow(engine)
     elif args.command == "assemble":
         slice_obj = KennelSlice(
             host_id=args.host_id,
